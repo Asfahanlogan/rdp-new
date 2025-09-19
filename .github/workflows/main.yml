@@ -16,14 +16,14 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
             -Name "fDenyTSConnections" -Value 0 -Force
 
-          # Optional: disable NLA (change with caution)
+          # Optional: disable NLA (change if you need)
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "SecurityLayer" -Value 0 -Force
 
           # Firewall rule
-          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null || Write-Host "no existing rule"
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" || Write-Host "no existing rule"
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
 
@@ -34,120 +34,57 @@ jobs:
         run: |
           $username = "RDP"
           $plainPassword = "Hackerhacker2004@"
-          $backupFile = "$env:TEMP\secpol_backup.cfg"
-          $tempFile   = "$env:TEMP\secpol_modified.cfg"
 
-          Write-Host "Creating/updating user $username with static password."
+          Write-Host "Creating/updating user $username with static password 'Hackerhacker2004@'..."
 
-          # Try simple creation first
           try {
+              # Try using the modern cmdlet first
               $securePass = ConvertTo-SecureString $plainPassword -AsPlainText -Force
+
               if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
                   New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -ErrorAction Stop
-                  Write-Host "Created user via New-LocalUser."
               } else {
+                  # Update existing user's password
                   $user = Get-LocalUser -Name $username
                   $user | Set-LocalUser -Password $securePass -ErrorAction Stop
-                  Write-Host "Updated password for existing user via Set-LocalUser."
               }
 
-              # Ensure groups (ignore errors)
-              try { Add-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction Stop } catch { Write-Host "Add to Administrators may have failed or already exists." }
-              try { Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction Stop } catch { Write-Host "Add to Remote Desktop Users may have failed or already exists." }
+              # Ensure group membership
+              if (-not (Get-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue)) {
+                  Add-LocalGroupMember -Group "Administrators" -Member $username
+              }
+              if (-not (Get-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue)) {
+                  Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+              }
 
+              Write-Host "User created/updated via New-LocalUser / Set-LocalUser."
           } catch [Microsoft.PowerShell.Commands.InvalidPasswordException] {
-              Write-Warning "New-LocalUser rejected the password (policy). Attempting temporary policy relaxation and fallback methods."
+              Write-Warning "New-LocalUser rejected the password (policy). Falling back to 'net user' approach."
 
-              # Export current policy
-              secedit /export /cfg $backupFile | Out-Null
-              if (-not (Test-Path $backupFile)) {
-                  Write-Warning "Could not export security policy; proceeding with net user fallback."
+              # Fallback: try net user (may bypass some restrictions)
+              $exists = (net user $username) -match "The command completed successfully"
+              if ($exists) {
+                  # If exists, set password
+                  net user $username $plainPassword
               } else {
-                  $content = Get-Content $backupFile -Raw
-
-                  if ($content -notmatch '\[System Access\]') {
-                      $content += "`r`n[System Access]`r`n"
-                  }
-
-                  # Relax rules: set MinimumPasswordLength = 0 and PasswordComplexity = 0
-                  if ($content -match 'MinimumPasswordLength\s*=') {
-                      $content = $content -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 0'
-                  } else {
-                      $content = $content -replace '\[System Access\]', "[System Access]`r`nMinimumPasswordLength = 0"
-                  }
-
-                  if ($content -match 'PasswordComplexity\s*=') {
-                      $content = $content -replace 'PasswordComplexity\s*=\s*\d+', 'PasswordComplexity = 0'
-                  } else {
-                      $content = $content -replace '\[System Access\]', "[System Access]`r`nPasswordComplexity = 0"
-                  }
-
-                  Set-Content -Path $tempFile -Value $content -Encoding ASCII
-
-                  Write-Host "Applying relaxed security policy..."
-                  secedit /configure /db "$env:TEMP\secedit.sdb" /cfg $tempFile /areas SECURITYPOLICY | Out-Null
-                  Start-Sleep -Seconds 2
-
-                  # Retry New-LocalUser after relaxation
-                  try {
-                      $securePass = ConvertTo-SecureString $plainPassword -AsPlainText -Force
-                      if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
-                          New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -ErrorAction Stop
-                          Write-Host "Created user via New-LocalUser after relaxing policy."
-                      } else {
-                          $user = Get-LocalUser -Name $username
-                          $user | Set-LocalUser -Password $securePass -ErrorAction Stop
-                          Write-Host "Updated password for existing user via Set-LocalUser after relaxing policy."
-                      }
-
-                      try { Add-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction Stop } catch { Write-Host "Add to Administrators may have failed or already exists." }
-                      try { Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction Stop } catch { Write-Host "Add to Remote Desktop Users may have failed or already exists." }
-                  } catch {
-                      Write-Warning "New-LocalUser still failed after policy change; using net user fallback."
-                      # net user fallback
-                      $addOut = net user $username $plainPassword /add 2>&1
-                      if ($LASTEXITCODE -ne 0) {
-                          Write-Host "net user add returned non-zero; attempting to set password for existing user."
-                          net user $username $plainPassword 2>&1 | Out-Null
-                      } else {
-                          Write-Host "Created user via net user."
-                      }
-                      net localgroup Administrators $username /add 2>&1 | Out-Null
-                      net localgroup "Remote Desktop Users" $username /add 2>&1 | Out-Null
-                  }
-
-                  # Restore original policy
-                  Write-Host "Restoring original security policy..."
-                  secedit /configure /db "$env:TEMP\secedit_restore.sdb" /cfg $backupFile /areas SECURITYPOLICY | Out-Null
-                  Start-Sleep -Seconds 2
-
-                  # Cleanup
-                  Remove-Item $tempFile -ErrorAction SilentlyContinue
-                  Remove-Item "$env:TEMP\secedit.sdb" -ErrorAction SilentlyContinue
-                  Remove-Item "$env:TEMP\secedit_restore.sdb" -ErrorAction SilentlyContinue
+                  # Create user and set password
+                  net user $username $plainPassword /add
               }
 
+              # Add to groups
+              net localgroup Administrators $username /add
+              net localgroup "Remote Desktop Users" $username /add
+
+              Write-Host "User created/updated via net user fallback."
           } catch {
-              Write-Warning "Unexpected error during user creation: $_"
-              # final fallback: try net user
-              try {
-                  net user $username $plainPassword /add 2>&1 | Out-Null
-                  net localgroup Administrators $username /add 2>&1 | Out-Null
-                  net localgroup "Remote Desktop Users" $username /add 2>&1 | Out-Null
-                  Write-Host "Created user via net user fallback (final)."
-              } catch {
-                  Write-Error "Final fallback failed: $_"
-                  exit 1
-              }
+              Write-Error "Unexpected error creating/updating user: $_"
+              exit 1
           }
 
-          # Confirm user exists
-          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
-              Write-Warning "Get-LocalUser cannot find $username; but net user may have created it. Continuing."
-          }
-
+          # Export env values for later steps
           Add-Content -Path $env:GITHUB_ENV -Value "RDP_USER=$username"
-          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=Hackerhacker2004@"
+          # We will print the password below because you requested it
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=admin123"
 
       - name: Install Tailscale
         shell: pwsh
